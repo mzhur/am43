@@ -1,130 +1,212 @@
-from bluepy import btle
+from bleak import BleakClient
 import asyncio, logging, json
 from datetime import datetime
 from binascii import crc32
 
-class AM43Delegate(btle.DefaultDelegate):
-    def __init__(self, cover):
-        self.cover = cover
-        btle.DefaultDelegate.__init__(self)
-    def handleNotification(self, cHandle, data):
-        if (data[1] == self.cover.IdBattery):
-            self.cover.battery = data[7]
-        elif (data[1] == self.cover.IdPosition):
-            if self.cover.direction:
-                self.cover.position = data[5]
-            else:
-                self.cover.position = 100 - data[5]
-        elif (data[1] == self.cover.IdLight):
-            self.cover.light = data[4] * 12.5
+CHAR_UUID = "0000fe51-0000-1000-8000-00805f9b34fb"
+
+
+def _ts():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
 
 class AM43Blind():
-    IdMove = 0x0d  #not used in code yet
+    IdMove = 0x0d
     IdStop = 0x0a
     IdBattery = 0xa2
     IdLight = 0xaa
     IdPosition = 0xa7
-    IdPosition2 = 0xa8  #not used in code yet
-    IdPosition3 = 0xa9  #not used in code yet
-    
-    def __init__(self, mac, name, direction = 'clockwise', topic='homeassistant/covers/') -> None:
+    IdPosition2 = 0xa8
+    IdPosition3 = 0xa9
+
+    START_BYTE = 0x9a
+    DEFAULT_MAX_ATTEMPTS = 3          # раньше max_attempts=None => бесконечный реконнект
+    NOTIFY_TIMEOUT = 10               # сек ожидания ответа на каждый запрос
+    RECONNECT_DELAY = 5               # сек между попытками подключения
+    INPROGRESS_RETRY_DELAY = 1.0      # короткий повтор при org.bluez InProgress
+    BLE_SETTLE_DELAY = 1.5            # сек паузы после disconnect (даём BlueZ доразорвать)
+
+    _adapter_lock = asyncio.Lock()    # один адаптер -> одно подключение за раз (на все экземпляры)
+
+    def __init__(self, mac, name, direction='clockwise', topic='homeassistant/covers/') -> None:
         self.mac = mac
-        if direction == 'clockwise':
-            self.direction = False
-        else:
-            self.direction = True
-        self.position = None    
+        self.direction = direction != 'clockwise'
+        self.position = None
         self.battery = None
         self.light = None
         self.name = name
         self.log = logging.getLogger()
         self.topic = topic + mac
-        
-    async def _write_message(self, characteristic, dev, id, data, bWaitForNotifications):
-        # Construct message
-        msg = bytearray({0x9a})
-        msg += bytearray({id})
-        msg += bytearray({len(data)})
-        msg += bytearray(data)
-        # Calculate checksum (xor)
+
+    # ------------------------------------------------------------------ utils
+    def _build_message(self, id, data):
+        msg = bytearray([self.START_BYTE, id, len(data)]) + bytearray(data)
         csum = 0
         for x in msg:
-            csum = csum ^ x
-        msg += bytearray({csum})
-        while characteristic:
-            result = characteristic.write(msg)
-            if (result["rsp"][0] == "wr"):
-                self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success send command to device {self.mac}\n")
-                if (bWaitForNotifications):
-                    if (dev.waitForNotifications(10)):
-                        self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success get response from device {self.mac}\n")
-                        return True
-                    else:
-                        return False
-                else:
-                    self.log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Don't wait response from device {self.mac}\n")
-                    return True
-            await asyncio.sleep(1)
-        return False
+            csum ^= x
+        msg += bytearray([csum])
+        return msg
 
-    
-    async def getPosition(self):
-        dev = await self._conect_device()
-        self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success connect to device {self.mac}\n")
-        BlindsControlService = dev.getServiceByUUID("fe50")
-        if BlindsControlService:
-            BlindsControlServiceCharacteristic = BlindsControlService.getCharacteristics("fe51")[0]
-        else:
-            return 0
-        if BlindsControlServiceCharacteristic.supportsRead():
-            
-            bSuccess = dev.setDelegate(AM43Delegate(self))
-            bSuccess = await self._write_message(BlindsControlServiceCharacteristic, dev, self.IdBattery, [0x01], True)
-            bSuccess = await self._write_message(BlindsControlServiceCharacteristic, dev, self.IdPosition, [0x01], True)
-            bSuccess = await self._write_message(BlindsControlServiceCharacteristic, dev, self.IdLight, [0x01], True)
-            dev.disconnect()
-            self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success disconnect from device {self.mac}\n")
-            return 1
-        else:
-            return 0
-                      
+    def _valid_frame(self, data) -> bool:
+        """Проверка целостности входящего кадра: стартовый байт, согласованность
+        поля длины и XOR-контрольная сумма (последний байт). Битые пакеты, дающие
+        ложные значения света/позиции, отсекаются здесь."""
+        try:
+            # Минимально валидный кадр = [0x9a, id, 0x00, csum] = 4 байта (payload длины 0).
+            if data is None or len(data) < 4:
+                return False
+            if data[0] != self.START_BYTE:
+                return False
+            # кадр: [0x9a, id, payload_len, *payload, csum]
+            if len(data) != 3 + data[2] + 1:
+                return False
+            csum = 0
+            for b in data[:-1]:
+                csum ^= b
+            return csum == data[-1]
+        except (IndexError, TypeError):
+            return False
 
-    async def setPosition(self, position):
-        dev = await self._conect_device()
-        if self.direction:
-            blind_command = position
-        else:
-            blind_command = 100 - position
-        self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success connect to device {self.mac}\n")
-        BlindsControlService = dev.getServiceByUUID("fe50")
-        if BlindsControlService:
-            BlindsControlServiceCharacteristic = BlindsControlService.getCharacteristics("fe51")[0]
-            if BlindsControlServiceCharacteristic:
-                bSuccess = await self._write_message(BlindsControlServiceCharacteristic, dev, self.IdMove, [blind_command], False)
-                dev.disconnect()
-                self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success disconnect to device {self.mac}\n")
-                if bSuccess:
-                    self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success return {self.mac}\n")
-                    self.position = position
-                    return True
+    async def _safe_disconnect(self, client):
+        """Отключение без исключений + пауза, чтобы BlueZ успел доразорвать
+        соединение до следующего подключения (иначе org.bluez InProgress)."""
+        try:
+            await client.disconnect()
+        except Exception as e:
+            self.log.debug(f"{_ts()} - Disconnect error for {self.mac}: {type(e).__name__}: {e}")
+        self.log.debug(f"{_ts()} - Disconnected from device {self.mac}")
+        await asyncio.sleep(self.BLE_SETTLE_DELAY)
+
+    # --------------------------------------------------------------- position
+    async def getPosition(self, max_attempts=None):
+        """Полный опрос: батарея + позиция + свет.
+        Возвращает set имён реально обновлённых полей, например {'position', 'light'}."""
+        async with self._adapter_lock:
+            return await self._read(('battery', 'position', 'light'), max_attempts)
+
+    async def getStatus(self, max_attempts=None):
+        """Облегчённый опрос: только батарея + позиция, без команды света (0xaa).
+        Возвращает set обновлённых полей ({'position', 'battery'})."""
+        async with self._adapter_lock:
+            return await self._read(('battery', 'position'), max_attempts)
+
+    async def getLight(self, max_attempts=None):
+        """Читает ТОЛЬКО уровень освещённости (команда 0xaa), независимо от позиции.
+        Возвращает True, если значение обновилось. ConnectionError при сбое связи."""
+        async with self._adapter_lock:
+            return 'light' in await self._read(('light',), max_attempts)
+
+    # Соответствие имя поля -> id команды запроса
+    def _field_cmd(self, field):
+        return {'battery': self.IdBattery,
+                'position': self.IdPosition,
+                'light': self.IdLight}[field]
+
+    async def _read(self, fields, max_attempts=None):
+        """Подключается, запрашивает указанные поля (каждое — своей командой) и
+        возвращает set реально обновлённых. Пустой set -> подключились, но ответа
+        не было (старые значения не тронуты). ConnectionError при сбое подключения."""
+        client = await self._connect_device(max_attempts)
+        self.log.debug(f"{_ts()} - Connected to device {self.mac} (read {sorted(fields)})")
+        refreshed = set()
+        events = {f: asyncio.Event() for f in fields}
+        try:
+            def notification_handler(sender, data):
+                if not self._valid_frame(data):
+                    self.log.warning(f"{_ts()} - Dropped bad frame from {self.mac}: "
+                                     f"{bytes(data).hex() if data is not None else None}")
+                    return
+                cmd = data[1]
+                if cmd == self.IdBattery and len(data) > 7:
+                    self.battery = data[7]
+                    if 'battery' in events:
+                        events['battery'].set()
+                elif cmd == self.IdPosition and len(data) > 5:
+                    raw = data[5] if self.direction else 100 - data[5]
+                    self.position = max(0, min(100, raw))
+                    if 'position' in events:
+                        events['position'].set()
+                elif cmd == self.IdLight and len(data) > 4:
+                    # датчик отдаёт 1 байт (0..~9); шкала *12.5 даёт ступени 0..112.5.
+                    # Клиппим в 0..100 (значение публикуется в HA как проценты).
+                    self.light = min(100.0, data[4] * 12.5)
+                    if 'light' in events:
+                        events['light'].set()
                 else:
-                    self.log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Unsuccess return {self.mac}\n")
-                    return False
-        dev.disconnect()
-        self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Success disconnect to device {self.mac}\n")
-        
-    async def _conect_device(self):
+                    # Валидный, но необрабатываемый/незапрошенный кадр (например, 0xa8 —
+                    # служебное уведомление привода о движении). Игнорируем без шума.
+                    self.log.debug(f"{_ts()} - Ignored frame 0x{cmd:02x} from {self.mac}: "
+                                   f"{bytes(data).hex()}")
+
+            await client.start_notify(CHAR_UUID, notification_handler)
+
+            for field in fields:
+                cmd_id = self._field_cmd(field)
+                await client.write_gatt_char(CHAR_UUID, self._build_message(cmd_id, [0x01]), response=False)
+                self.log.debug(f"{_ts()} - Sent request 0x{cmd_id:02x} ({field}) to {self.mac}")
+                try:
+                    await asyncio.wait_for(events[field].wait(), timeout=self.NOTIFY_TIMEOUT)
+                    refreshed.add(field)
+                    self.log.debug(f"{_ts()} - Got response for 0x{cmd_id:02x} from {self.mac}")
+                except asyncio.TimeoutError:
+                    self.log.warning(f"{_ts()} - Timeout waiting for 0x{cmd_id:02x} ({field}) from {self.mac}")
+
+            await client.stop_notify(CHAR_UUID)
+            return refreshed
+        except Exception as e:
+            self.log.warning(f"{_ts()} - Error reading from {self.mac}: {type(e).__name__}: {e}")
+            return refreshed
+        finally:
+            await self._safe_disconnect(client)
+
+    # --------------------------------------------------------------- set move
+    async def setPosition(self, position, max_attempts=DEFAULT_MAX_ATTEMPTS):
+        async with self._adapter_lock:
+            return await self._setPosition(position, max_attempts)
+
+    async def _setPosition(self, position, max_attempts):
+        position = max(0, min(100, int(position)))
+        client = await self._connect_device(max_attempts=max_attempts)
+        blind_command = position if self.direction else 100 - position
+        self.log.debug(f"{_ts()} - Connected to device {self.mac}")
+        try:
+            await client.write_gatt_char(CHAR_UUID, self._build_message(self.IdMove, [blind_command]), response=False)
+            self.log.debug(f"{_ts()} - Sent position command to {self.mac}")
+            self.position = position   # оптимистично; реальное значение подтвердит getPosition
+            return True
+        except Exception as e:
+            self.log.warning(f"{_ts()} - Failed to set position on {self.mac}: {type(e).__name__}: {e}")
+            return False
+        finally:
+            await self._safe_disconnect(client)
+
+    # --------------------------------------------------------------- connect
+    async def _connect_device(self, max_attempts=None):
+        # None теперь означает «использовать значение по умолчанию», а не «вечно».
+        if max_attempts is None:
+            max_attempts = self.DEFAULT_MAX_ATTEMPTS
         attempt = 0
         while True:
-           attempt += 1
-           try:
-                self.log.debug(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Connecting to device {self.name} (attempt {attempt})")
-                return btle.Peripheral(self.mac)
-           except Exception as e:
-                self.log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - unsuccess connecting to device {self.name} (attempt {attempt}): {type(e).__name__}: {e}")
-                await asyncio.sleep(5)
+            attempt += 1
+            try:
+                self.log.debug(f"{_ts()} - Connecting to device {self.name} (attempt {attempt})")
+                client = BleakClient(self.mac)
+                await client.connect()
+                return client
+            except Exception as e:
+                self.log.warning(f"{_ts()} - Failed to connect to {self.name} (attempt {attempt}): "
+                                 f"{type(e).__name__}: {e}")
+                if attempt >= max_attempts:
+                    raise ConnectionError(
+                        f"Failed to connect to {self.name} after {max_attempts} attempts") from e
+                # InProgress — стек ещё разрывает прошлое соединение; ждём чуть-чуть и повторяем.
+                delay = self.INPROGRESS_RETRY_DELAY if 'InProgress' in str(e) else self.RECONNECT_DELAY
+                await asyncio.sleep(delay)
 
+    # --------------------------------------------------------------- helpers
     def to_json(self):
-        return json.dumps({'~': self.topic, 'name': self.name, 'unique_id': self.mac, 'cmd_t': '~/set', 'set_pos_t': '~/set_position', 'pos_t': '~/position'})
+        return json.dumps({'~': self.topic, 'name': self.name, 'unique_id': self.mac,
+                           'cmd_t': '~/set', 'set_pos_t': '~/set_position', 'pos_t': '~/position'})
+
     def unique_id(self):
         return crc32(bytes(self.mac, encoding='utf-8'))
