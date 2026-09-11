@@ -1,155 +1,349 @@
-import asyncio, logging, signal, json, argparse, sys, uvloop, os
-from encodings.utf_8 import encode
-from gmqtt import Client as MQTTClient
+# =============================================================================
+#  AM43 BLE blind -> MQTT bridge (исправленная версия, v2)
+#
+#  Архитектура опроса:
+#   * poll_loop  — позиция/батарея. Лёгкий запрос getStatus() (без команды
+#                  света 0xaa). Публикует только реально обновлённые поля и
+#                  считает опрос неуспешным, если позиция не пришла (stale не
+#                  публикуется). position == 0 — валидная закрытая штора.
+#   * light_loop — освещённость отдельным циклом через getLight(). Читает и
+#                  публикует свет ТОЛЬКО когда привод простоял >= LIGHT_SETTLE,
+#                  поэтому отсчёт АЦП, привязанный к ходу мотора, наружу не идёт
+#                  и не замыкает петлю в солнечных автоматиках HA.
+#
+#  Прочее: MQTT LWT/availability, per-device asyncio.Lock, безопасный разбор
+#  payload, никаких перезагрузок хоста (стойкий отказ -> чистый выход на рестарт
+#  службой systemd).
+# =============================================================================
+
+import asyncio, logging, signal, json, argparse, sys, uvloop, time
+from gmqtt import Client as MQTTClient, Message
 from am43 import AM43Blind
 from datetime import datetime
 
 LOG_LEVEL = logging.INFO
 exit_status = 0
 
-#Создаем парсер конфигурации
-def createParser ():
+# --- настраиваемые параметры -------------------------------------------------
+MOTOR_DELAY         = 40    # сек ожидания завершения хода мотора перед чтением
+COMMAND_RETRIES     = 3     # попыток BLE-подключения на команду
+POLL_RETRIES        = 3     # попыток BLE-подключения на опрос
+POLL_INTERVAL       = 120   # сек между циклами опроса позиции/батареи
+LIGHT_POLL_INTERVAL = 120   # сек между циклами опроса света
+LIGHT_SETTLE        = 300   # сек тишины привода, прежде чем читать/публиковать свет
+MAX_CONSEC_FAILURES = 10    # подряд отказов на устройство -> выход на рестарт
+# -----------------------------------------------------------------------------
+
+
+def createParser():
     parser = argparse.ArgumentParser()
-    parser.add_argument ('-c', '--config', default='settings.conf')
+    parser.add_argument('-c', '--config', default='settings.conf')
     return parser
+
+
 parser = createParser()
 
-#Загружаем конфигурацию из файла
 with open(parser.parse_args().config) as f:
-        CONFIG = json.load(f)
-#Если нет адреса mqtt, то и не запускаемся
+    CONFIG = json.load(f)
+
 if CONFIG.get('mqtt_host') is None:
     sys.exit("В конфигурационном файле не обнаружен адрес MQTT сервера")
 
-#ускоряем asyncio
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
-#создаем log
-if CONFIG.get('log_file') is None:
-    f_name = "am43cover.log"
-else:
-    f_name = CONFIG['log_file']
-
+f_name = CONFIG.get('log_file') or "am43cover.log"
 try:
     logging.basicConfig(filename=f_name, filemode='a', level=LOG_LEVEL, encoding='utf-8')
-except:
-    with open(f_name,'w') as f:
+except Exception:
+    with open(f_name, 'w') as f:
         f.write(f_name)
     logging.basicConfig(filename=f_name, filemode='a', level=LOG_LEVEL, encoding='utf-8')
 log = logging.getLogger()
 
-#установим сигнал, чтобы корректно выйти
 STOP = asyncio.Event()
 
+
 def ask_exit(*args):
-    log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Start exitin by user request\n")
+    log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Start exiting by user request\n")
     STOP.set()
 
+
 def err_exit(*args):
+    global exit_status
     exit_status = 1
     ask_exit()
 
-#Здесь обрабатываем входящие запросы mqtt
+
+# --- MQTT с Last-Will: при падении моста брокер сам опубликует "offline" -------
+BRIDGE_ID = "am43blindserver"
+AVAILABILITY_TOPIC = f"{BRIDGE_ID}/availability"
+PAYLOAD_ONLINE = "online"
+PAYLOAD_OFFLINE = "offline"
+
+_will = Message(AVAILABILITY_TOPIC, PAYLOAD_OFFLINE, qos=1, retain=True)
+mqtt = MQTTClient(BRIDGE_ID, will_message=_will)
+
+AM43_COVERS = {}          # mac -> AM43Blind
+LOCKS = {}                # mac -> asyncio.Lock (сериализация доступа к BLE на устройство)
+last_move = {}            # mac -> time.monotonic() последней команды движения
+READ_LIGHT = {}           # mac -> bool: читать/публиковать яркость (по умолчанию False)
+
+
+def with_availability(config_json: str) -> str:
+    """Добавляет availability-топик в discovery-конфиг, чтобы HA понимал офлайн."""
+    cfg = json.loads(config_json)
+    cfg['availability_topic'] = AVAILABILITY_TOPIC
+    cfg['payload_available'] = PAYLOAD_ONLINE
+    cfg['payload_not_available'] = PAYLOAD_OFFLINE
+    return json.dumps(cfg)
+
+
+def publish_position_battery(cover, refreshed=None):
+    """Публикует позицию и батарею. Если передан refreshed (set обновлённых
+    полей), батарея публикуется только когда реально обновилась."""
+    if cover.position is not None:
+        mqtt.publish(cover.topic + '/position', int(cover.position), qos=1, retain=True)
+    if cover.battery is not None and (refreshed is None or 'battery' in refreshed):
+        mqtt.publish(cover.topic + '/battery', int(cover.battery), qos=1, retain=True)
+
+
+def publish_light(cover):
+    if cover.light is not None:
+        mqtt.publish(cover.topic + '/light', int(cover.light), qos=1, retain=True)
+
+
+async def _execute_cover_command(cover, mac, target):
+    target = max(0, min(100, int(target)))
+    async with LOCKS[mac]:
+        try:
+            success = await cover.setPosition(target, max_attempts=COMMAND_RETRIES)
+        except ConnectionError as e:
+            # Сбой одной команды НЕ роняет весь мост — стойкие отказы ловит poll_loop.
+            log.error(f'Cannot connect to {mac} after {COMMAND_RETRIES} attempts: {e}')
+            return
+        if not success:
+            log.warning(f'Command write failed for {mac}')
+            return
+
+        # Помечаем момент хода: light_loop теперь не тронет свет ещё LIGHT_SETTLE секунд.
+        last_move[mac] = time.monotonic()
+        log.info(f'Command sent to {mac} (target={target}), waiting {MOTOR_DELAY}s for motor')
+        await asyncio.sleep(MOTOR_DELAY)
+
+        try:
+            refreshed = await cover.getStatus(max_attempts=COMMAND_RETRIES)
+        except ConnectionError:
+            log.warning(f'Could not read status after command for {mac}')
+            return
+        # Свет здесь НЕ публикуем — этим занимается light_loop, только в покое.
+        publish_position_battery(cover, refreshed)
+        log.info(f'{mac}: position={cover.position}, battery={cover.battery}, refreshed={sorted(refreshed)}')
+
+
 async def on_message(client, topic, payload, qos, properties):
-    log.info('[RECV MSG {}] TOPIC: {} PAYLOAD: {} QOS: {} PROPERTIES: {}'
-                 .format(client._client_id, topic, payload, qos, properties))
-    for mac in AM43_COVERS:
-        if AM43_COVERS[mac].topic + '/set_position' == topic:
-            log.info(f'Setting position data {int(payload)}')
-            if await AM43_COVERS[mac].setPosition(int(payload)):
-                log.info(f'Success, curent position data {AM43_COVERS[mac].position}')
+    text = payload.decode('utf-8', errors='ignore') if isinstance(payload, (bytes, bytearray)) else str(payload)
+    log.info(f'[RECV] TOPIC: {topic} PAYLOAD: {text!r} QOS: {qos}')
+    # Снимок словаря: init_loop может ещё добавлять устройства, а во время
+    # await внутри обработки команды размер dict изменится -> RuntimeError.
+    for mac, cover in list(AM43_COVERS.items()):
+        if topic == cover.topic + '/set_position':
+            try:
+                target = int(text)
+            except ValueError:
+                log.warning(f'Bad set_position payload for {mac}: {text!r}')
+                return 0
+            await _execute_cover_command(cover, mac, target)
+        elif topic == cover.topic + '/set':
+            cmd = text.strip().upper()
+            if cmd == 'OPEN':
+                await _execute_cover_command(cover, mac, 100)
+            elif cmd == 'CLOSE':
+                await _execute_cover_command(cover, mac, 0)
             else:
-                log.info(f'Unsuccess, curent position data {AM43_COVERS[mac].position}')
-            mqtt.publish(AM43_COVERS[mac].topic + '/position', AM43_COVERS[mac].position, qos=1)
-        elif AM43_COVERS[mac].topic + '/set' == topic:
-            if str(payload, encoding='utf-8') == 'OPEN':
-                if await AM43_COVERS[mac].setPosition(100):
-                    log.info(f'Success, curent position data {AM43_COVERS[mac].position}')
-                else:
-                    log.info(f'Unsuccess, curent position data {AM43_COVERS[mac].position}')
-            elif str(payload, encoding='utf-8') == 'CLOSE':
-                if await AM43_COVERS[mac].setPosition(0):
-                    log.info(f'Success, curent position data {AM43_COVERS[mac].position}')
-                else:
-                    log.info(f'Unsuccess, curent position data {AM43_COVERS[mac].position}')
-            mqtt.publish(AM43_COVERS[mac].topic + '/position', AM43_COVERS[mac].position, qos=1)
-            
+                log.warning(f'Unknown set command for {mac}: {cmd!r}')
+    return 0
 
 
-    return 0                    
+def on_connect(client, flags, rc, properties):
+    log.info('MQTT connected')
+    client.publish(AVAILABILITY_TOPIC, PAYLOAD_ONLINE, qos=1, retain=True)
+    # Переподписка на случай реконнекта (на первом connect список ещё пуст —
+    # тогда подписки оформляются в init_loop после инициализации устройств).
+    for mac, cover in list(AM43_COVERS.items()):
+        client.subscribe(cover.topic + '/set_position', qos=1)
+        client.subscribe(cover.topic + '/set', qos=1)
 
 
-#Создадим объект mqtt сервера, зададим обработчик событий
-mqtt = MQTTClient("am43blindserver")
 mqtt.on_message = on_message
+mqtt.on_connect = on_connect
 mqtt.on_disconnect = err_exit
-#здесь будем хранить сущности каждой шторы из конфигурации
-AM43_COVERS = {}
 
-async def update_current_data(loop, mqtt):
-    trying_count = 0
-    while trying_count < 10:
-        for device in AM43_COVERS:
-            await asyncio.sleep(120)
-            if await AM43_COVERS[device].getPosition() == 0:
-                trying_count = trying_count + 1
-                log.warning(f'Cant connect to bluetooth devices {device} {trying_count} times')
+
+async def poll_loop():
+    """Опрос позиции/батареи. getStatus возвращает set реально обновлённых
+    полей: если 'position' не пришла — публикацию пропускаем (никаких stale),
+    и наращиваем счётчик отказов. position == 0 (закрыто) — это успех."""
+    global exit_status
+    failures = {mac: 0 for mac in AM43_COVERS}
+    while not STOP.is_set():
+        for mac, cover in AM43_COVERS.items():
+            if STOP.is_set():
+                break
+            async with LOCKS[mac]:
+                try:
+                    refreshed = await cover.getStatus(max_attempts=POLL_RETRIES)
+                except ConnectionError:
+                    failures[mac] += 1
+                    log.warning(f'BLE connect failed for {mac} ({failures[mac]}/{MAX_CONSEC_FAILURES})')
+                    if failures[mac] >= MAX_CONSEC_FAILURES:
+                        log.error(f'{mac}: giving up after {MAX_CONSEC_FAILURES} failures, '
+                                  f'exiting for service restart')
+                        exit_status = 1
+                        STOP.set()
+                    continue
+
+                if 'position' not in refreshed:
+                    # Подключились, но позиция не ответила — не публикуем устаревшее.
+                    failures[mac] += 1
+                    log.warning(f'{mac}: position not refreshed ({failures[mac]}/{MAX_CONSEC_FAILURES})')
+                    if failures[mac] >= MAX_CONSEC_FAILURES:
+                        exit_status = 1
+                        STOP.set()
+                    continue
+
+                failures[mac] = 0
+                publish_position_battery(cover, refreshed)
+
+        try:
+            await asyncio.wait_for(STOP.wait(), timeout=POLL_INTERVAL)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def light_loop():
+    """Отдельный цикл опроса света через getLight(). Читает свет только если
+    привод простоял >= LIGHT_SETTLE, поэтому привязанный к движению отсчёт
+    наружу не публикуется. Сбои света некритичны — просто пропускаем."""
+    while not STOP.is_set():
+        for mac, cover in AM43_COVERS.items():
+            if STOP.is_set():
+                break
+            if not READ_LIGHT.get(mac):
+                continue   # чтение яркости выключено для этого устройства
+            idle = time.monotonic() - last_move.get(mac, 0.0)
+            if idle <= LIGHT_SETTLE:
+                log.debug(f'{mac}: light skip (idle {int(idle)}s < {LIGHT_SETTLE}s)')
+                continue
+            async with LOCKS[mac]:
+                # Повторная проверка: вдруг команда пришла, пока ждали блокировку.
+                if (time.monotonic() - last_move.get(mac, 0.0)) <= LIGHT_SETTLE:
+                    continue
+                try:
+                    ok = await cover.getLight(max_attempts=POLL_RETRIES)
+                except ConnectionError:
+                    log.warning(f'{mac}: light read connect failed')
+                    continue
+            if ok:
+                publish_light(cover)
+                log.debug(f'{mac}: light={int(cover.light)} published (idle {int(idle)}s)')
             else:
-                trying_count = 0
-                log.debug(f'test new function {device}: Position - {AM43_COVERS[device].position}, Battary {AM43_COVERS[device].battery}, Light {AM43_COVERS[device].light}')
-                mqtt.publish(AM43_COVERS[device].topic + '/position', int(AM43_COVERS[device].position), retain=True)
-                if AM43_COVERS[device].battery is not None:
-                    mqtt.publish(AM43_COVERS[device].topic + '/battery', int(AM43_COVERS[device].battery), retain=True)
-                if AM43_COVERS[device].light is not None:
-                    mqtt.publish(AM43_COVERS[device].topic + '/light', int(AM43_COVERS[device].light), retain=True)
-    log.info(f'Cant connect to bluetooth devices more 10 time.... exit')
-    os.system('systemctl reboot -i')
-    STOP.set()
+                log.debug(f'{mac}: light not refreshed, keeping last value')
 
+        try:
+            await asyncio.wait_for(STOP.wait(), timeout=LIGHT_POLL_INTERVAL)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def init_loop(loop):
     await mqtt.connect(CONFIG['mqtt_host'])
-    for device in CONFIG['devices']:
-        AM43_COVERS[device] = AM43Blind(device, CONFIG['devices'][device]['name'], CONFIG['devices'][device]['direction'], CONFIG['devices'][device]['topic'])
-        log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Device: {AM43_COVERS[device].to_json()}\n")
-        mqtt.publish(f"homeassistant/cover/{AM43_COVERS[device].unique_id()}/config", AM43_COVERS[device].to_json(), retain=True)
-        # discovery для дополнительных сенсоров
-        light_discovery = json.dumps({
-            'name': f'{AM43_COVERS[device].name} light',
-            'unique_id': f'{AM43_COVERS[device].unique_id()}_light',
-            'state_topic': AM43_COVERS[device].topic + '/light',
-            'unit_of_measurement': '%',
-            'device_class': 'illuminance'
-        })
-        mqtt.publish(f"homeassistant/sensor/{AM43_COVERS[device].unique_id()}_light/config", light_discovery, retain=True)
 
-        await AM43_COVERS[device].getPosition()
-        log.info(f'Start position for {device}: {AM43_COVERS[device].position}')
-        log.info(f'Battary charging for {device}: {AM43_COVERS[device].battery}')
-        if AM43_COVERS[device].position is not None:
-            mqtt.publish(AM43_COVERS[device].topic + '/position', int(AM43_COVERS[device].position), retain=True)
-            if AM43_COVERS[device].battery is not None:
-                mqtt.publish(AM43_COVERS[device].topic + '/battery', int(AM43_COVERS[device].battery), retain=True)
-            if AM43_COVERS[device].light is not None:
-                mqtt.publish(AM43_COVERS[device].topic + '/light', int(AM43_COVERS[device].light), retain=True)
+    for device in CONFIG['devices']:
+        cover = AM43Blind(device,
+                          CONFIG['devices'][device]['name'],
+                          CONFIG['devices'][device]['direction'],
+                          CONFIG['devices'][device]['topic'])
+        AM43_COVERS[device] = cover
+        LOCKS[device] = asyncio.Lock()
+        last_move[device] = 0.0   # ещё не двигали -> свет можно прочитать сразу
+        # Чтение/публикация яркости — ТОЛЬКО если явно задано параметром read_light: true
+        # в settings.conf у конкретного устройства (по умолчанию выключено). При выключенном
+        # свете стартовый опрос идёт getStatus() (без команды 0xaa), light_loop не запускается,
+        # discovery-сенсор света не публикуется, а ранее retained-конфиг снимается.
+        read_light = bool(CONFIG['devices'][device].get('read_light', False))
+        READ_LIGHT[device] = read_light
+
+        log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Device: {cover.to_json()} (read_light={read_light})\n")
+
+        # Discovery с availability-топиком
+        mqtt.publish(f"homeassistant/cover/{cover.unique_id()}/config",
+                     with_availability(cover.to_json()), retain=True)
+
+        light_cfg_topic = f"homeassistant/sensor/{cover.unique_id()}_light/config"
+        if read_light:
+            light_discovery = with_availability(json.dumps({
+                'name': f'{cover.name} light',
+                'unique_id': f'{cover.unique_id()}_light',
+                'state_topic': cover.topic + '/light',
+                'unit_of_measurement': '%',
+                'icon': 'mdi:brightness-percent'
+            }))
+            mqtt.publish(light_cfg_topic, light_discovery, retain=True)
+        else:
+            # Снимаем возможный ранее опубликованный discovery-сенсор света (пустой retained
+            # payload удаляет сущность в HA), чтобы не оставался осиротевший датчик яркости.
+            mqtt.publish(light_cfg_topic, b'', retain=True)
+
+        # Стартовое чтение состояния. С read_light — полный getPosition (battery+position+light,
+        # шлёт 0xaa); без него — облегчённый getStatus (battery+position), яркость не читаем вовсе.
+        try:
+            if read_light:
+                refreshed = await cover.getPosition(max_attempts=POLL_RETRIES)
+            else:
+                refreshed = await cover.getStatus(max_attempts=POLL_RETRIES)
+        except ConnectionError:
+            refreshed = set()
+            log.warning(f'Start read for {device}: connection failed')
+        log.info(f'Start position for {device}: {cover.position}, refreshed={sorted(refreshed)}')
+        if 'position' in refreshed:
+            publish_position_battery(cover, refreshed)
         else:
             log.warning(f'Start position for {device}: dont answered')
-        mqtt.subscribe(AM43_COVERS[device].topic + '/set_position', qos=1)
-        mqtt.subscribe(AM43_COVERS[device].topic + '/set', qos=1)
+        if read_light and 'light' in refreshed:   # на старте привод простоял -> можно отдать свет сразу
+            publish_light(cover)
+
         await asyncio.sleep(5)
-    updater = asyncio.create_task(update_current_data(loop, mqtt))
+
+    # Подписываемся на командные топики ТОЛЬКО после того, как ВСЕ устройства
+    # добавлены в AM43_COVERS. Иначе входящая команда начнёт итерировать словарь,
+    # который init_loop ещё наполняет -> RuntimeError: dictionary changed size.
+    for cover in list(AM43_COVERS.values()):
+        mqtt.subscribe(cover.topic + '/set_position', qos=1)
+        mqtt.subscribe(cover.topic + '/set', qos=1)
+
+    tasks = [asyncio.create_task(poll_loop())]
+    if any(READ_LIGHT.values()):
+        tasks.append(asyncio.create_task(light_loop()))
+    else:
+        log.info('light_loop не запущен: ни у одного устройства не включён read_light')
 
     await STOP.wait()
-    if exit_status > 0:
-        sys.exit(1)
-    else:
+    for t in tasks:
+        t.cancel()
+
+    # Корректно объявляем офлайн перед штатным отключением.
+    try:
+        mqtt.publish(AVAILABILITY_TOPIC, PAYLOAD_OFFLINE, qos=1, retain=True)
         await mqtt.disconnect()
-        sys.exit(1)
+    except Exception as e:
+        log.warning(f'Error during shutdown: {e}')
+
+    sys.exit(1 if exit_status > 0 else 0)
 
 
 if __name__ == '__main__':
-    loop = asyncio.get_event_loop()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     loop.add_signal_handler(signal.SIGINT, ask_exit)
     loop.add_signal_handler(signal.SIGTERM, ask_exit)
-    loop.run_until_complete(init_loop(loop,))
+    loop.run_until_complete(init_loop(loop))
