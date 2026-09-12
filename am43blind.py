@@ -43,7 +43,7 @@ def createParser():
 
 parser = createParser()
 
-with open(parser.parse_args().config) as f:
+with open(parser.parse_args().config, encoding="utf-8") as f:
     CONFIG = json.load(f)
 
 if CONFIG.get('mqtt_host') is None:
