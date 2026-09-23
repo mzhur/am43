@@ -294,6 +294,19 @@ async def init_loop(loop):
             # payload удаляет сущность в HA), чтобы не оставался осиротевший датчик яркости.
             mqtt.publish(light_cfg_topic, b'', retain=True)
 
+        # Датчик заряда (2026-09-23): с device_class battery штора попадает в общее
+        # Telegram-уведомление о низком заряде (HA sensor.low_battery_devices).
+        mqtt.publish(f"homeassistant/sensor/{cover.unique_id()}_battery/config",
+                     with_availability(json.dumps({
+                         'name': f'Штора {cover.name}: батарея',
+                         'unique_id': f'{cover.unique_id()}_battery',
+                         'state_topic': cover.topic + '/battery',
+                         'device_class': 'battery',
+                         'unit_of_measurement': '%',
+                         'state_class': 'measurement',
+                         'entity_category': 'diagnostic',
+                     })), retain=True)
+
         # Стартовое чтение состояния. С read_light — полный getPosition (battery+position+light,
         # шлёт 0xaa); без него — облегчённый getStatus (battery+position), яркость не читаем вовсе.
         try:
