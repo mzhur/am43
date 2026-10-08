@@ -25,6 +25,11 @@ class AM43Blind():
     RECONNECT_DELAY = 5               # сек между попытками подключения
     INPROGRESS_RETRY_DELAY = 1.0      # короткий повтор при org.bluez InProgress
     BLE_SETTLE_DELAY = 1.5            # сек паузы после disconnect (даём BlueZ доразорвать)
+    CONNECT_TIMEOUT = 45              # сек на одну попытку connect() целиком (скан + подключение + сервисы).
+                                      # Внутренние таймауты bleak (10-30 с) не покрывают D-Bus-вызовы к bluetoothd
+                                      # (StartDiscovery/StopDiscovery/Connect без ответа) — 2026-10-08 такой вызов
+                                      # завис навсегда и остановил мост целиком.
+    CONNECT_CANCEL_GRACE = 10         # сек ждать, пока отменённый connect() доразорвёт соединение
 
     _adapter_lock = asyncio.Lock()    # один адаптер -> одно подключение за раз (на все экземпляры)
 
@@ -181,6 +186,27 @@ class AM43Blind():
             await self._safe_disconnect(client)
 
     # --------------------------------------------------------------- connect
+    async def _connect_with_timeout(self, client):
+        """client.connect() с жёстким ограничением по времени. Отдельная задача, а не
+        asyncio.wait_for: при отмене bleak сам шлёт BlueZ Disconnect/StopDiscovery без
+        таймаута, и если bluetoothd не отвечает, wait_for ждал бы отмену вечно. Здесь
+        на отмену даётся CONNECT_CANCEL_GRACE, после чего задача бросается, а попытка
+        считается неудачной (TimeoutError -> обычный retry в _connect_device)."""
+        task = asyncio.ensure_future(client.connect())
+        done, _ = await asyncio.wait({task}, timeout=self.CONNECT_TIMEOUT)
+        if task in done:
+            return task.result()          # исключение connect() пробрасывается как раньше
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=self.CONNECT_CANCEL_GRACE)
+        if task in done:
+            if not task.cancelled():
+                task.exception()          # забрать, чтобы не было "exception was never retrieved"
+        else:
+            self.log.warning(f"{_ts()} - connect() to {self.name} ignores cancel for "
+                             f"{self.CONNECT_CANCEL_GRACE}s (bluetoothd not answering), abandoning task")
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        raise TimeoutError(f"connect() exceeded {self.CONNECT_TIMEOUT}s")
+
     async def _connect_device(self, max_attempts=None):
         # None теперь означает «использовать значение по умолчанию», а не «вечно».
         if max_attempts is None:
@@ -191,7 +217,7 @@ class AM43Blind():
             try:
                 self.log.debug(f"{_ts()} - Connecting to device {self.name} (attempt {attempt})")
                 client = BleakClient(self.mac)
-                await client.connect()
+                await self._connect_with_timeout(client)
                 return client
             except Exception as e:
                 self.log.warning(f"{_ts()} - Failed to connect to {self.name} (attempt {attempt}): "
