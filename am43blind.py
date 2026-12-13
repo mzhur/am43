@@ -12,17 +12,20 @@
 #                  и не замыкает петлю в солнечных автоматиках HA.
 #
 #  Прочее: MQTT LWT/availability, per-device asyncio.Lock, безопасный разбор
-#  payload, никаких перезагрузок хоста (стойкий отказ -> чистый выход на рестарт
-#  службой systemd).
+#  payload. Стойкий отказ BLE завершает мост для перезапуска systemd.
+#  Повторный отказ BLE вскоре после такого перезапуска перезагружает панель.
 # =============================================================================
 
 import asyncio, logging, signal, json, argparse, sys, uvloop, time
 from gmqtt import Client as MQTTClient, Message
 from am43 import AM43Blind
 from datetime import datetime
+from pathlib import Path
+import subprocess
 
 LOG_LEVEL = logging.INFO
 exit_status = 0
+ble_failed = False
 
 # --- настраиваемые параметры -------------------------------------------------
 MOTOR_DELAY         = 40    # сек ожидания завершения хода мотора перед чтением
@@ -32,6 +35,8 @@ POLL_INTERVAL       = 120   # сек между циклами опроса по
 LIGHT_POLL_INTERVAL = 120   # сек между циклами опроса света
 LIGHT_SETTLE        = 300   # сек тишины привода, прежде чем читать/публиковать свет
 MAX_CONSEC_FAILURES = 10    # подряд отказов на устройство -> выход на рестарт
+BLE_REBOOT_WINDOW = 70 * 60  # сек после перезапуска из-за отказа BLE
+BLE_RESTART_MARKER = Path("/run/am43blind-ble-restart")
 # -----------------------------------------------------------------------------
 
 
@@ -225,11 +230,44 @@ mqtt.on_connect = on_connect
 mqtt.on_disconnect = err_exit
 
 
+def take_ble_restart_marker():
+    """Возвращает время запуска после отказа BLE. /run очищается при загрузке панели."""
+    try:
+        BLE_RESTART_MARKER.unlink()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        log.error("Cannot consume BLE restart marker: %s", error)
+        return None
+    return time.monotonic()
+
+
+async def recover_after_ble_failure(ble_restart_started_at):
+    # Если перезагрузка не запустится, systemd снова запустит мост.
+    try:
+        BLE_RESTART_MARKER.touch(mode=0o600)
+    except OSError as error:
+        log.error("Cannot record BLE failure for service restart: %s", error)
+        return
+
+    if ble_restart_started_at is None:
+        return
+    elapsed = time.monotonic() - ble_restart_started_at
+    if elapsed > BLE_REBOOT_WINDOW:
+        return
+
+    log.error("BLE failed again %.1f minutes after restart, requesting panel reboot", elapsed / 60)
+    try:
+        await asyncio.to_thread(
+            subprocess.run, ["/usr/bin/systemctl", "--no-block", "reboot"], check=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        log.error("Could not request panel reboot: %s", error)
+
+
 async def poll_loop():
-    """Опрос позиции/батареи. getStatus возвращает set реально обновлённых
-    полей: если 'position' не пришла — публикацию пропускаем (никаких stale),
-    и наращиваем счётчик отказов. position == 0 (закрыто) — это успех."""
-    global exit_status
+    """Опрос позиции/батареи. Для успешного опроса нужен свежий ответ о позиции."""
+    global exit_status, ble_failed
     failures = {mac: 0 for mac in AM43_COVERS}
     while not STOP.is_set():
         for mac, cover in AM43_COVERS.items():
@@ -239,26 +277,24 @@ async def poll_loop():
                 try:
                     refreshed = await cover.getStatus(max_attempts=POLL_RETRIES)
                 except ConnectionError:
-                    failures[mac] += 1
-                    log.warning(f'BLE connect failed for {mac} ({failures[mac]}/{MAX_CONSEC_FAILURES})')
-                    if failures[mac] >= MAX_CONSEC_FAILURES:
-                        log.error(f'{mac}: giving up after {MAX_CONSEC_FAILURES} failures, '
-                                  f'exiting for service restart')
-                        exit_status = 1
-                        STOP.set()
-                    continue
+                    reason = "BLE connect failed"
+                else:
+                    if 'position' in refreshed:
+                        failures[mac] = 0
+                        publish_position_battery(cover, refreshed)
+                        continue
+                    reason = "Position not refreshed"
 
-                if 'position' not in refreshed:
-                    # Подключились, но позиция не ответила — не публикуем устаревшее.
-                    failures[mac] += 1
-                    log.warning(f'{mac}: position not refreshed ({failures[mac]}/{MAX_CONSEC_FAILURES})')
-                    if failures[mac] >= MAX_CONSEC_FAILURES:
-                        exit_status = 1
-                        STOP.set()
-                    continue
-
-                failures[mac] = 0
-                publish_position_battery(cover, refreshed)
+                if STOP.is_set():
+                    break
+                failures[mac] += 1
+                log.warning("%s for %s (%d/%d)", reason, mac, failures[mac], MAX_CONSEC_FAILURES)
+                if failures[mac] >= MAX_CONSEC_FAILURES:
+                    log.error("%s: giving up after %d BLE failures, exiting for service restart",
+                              mac, MAX_CONSEC_FAILURES)
+                    exit_status = 1
+                    ble_failed = True
+                    STOP.set()
 
         try:
             await asyncio.wait_for(STOP.wait(), timeout=POLL_INTERVAL)
@@ -302,6 +338,7 @@ async def light_loop():
 
 
 async def init_loop(loop):
+    ble_restart_started_at = take_ble_restart_marker()
     await mqtt.connect(CONFIG['mqtt_host'])
 
     for device in CONFIG['devices']:
@@ -390,6 +427,9 @@ async def init_loop(loop):
     await STOP.wait()
     for t in tasks:
         t.cancel()
+
+    if ble_failed:
+        await recover_after_ble_failure(ble_restart_started_at)
 
     # Корректно объявляем офлайн перед штатным отключением.
     try:
