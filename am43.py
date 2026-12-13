@@ -164,23 +164,32 @@ class AM43Blind():
         finally:
             await self._safe_disconnect(client)
 
-    # --------------------------------------------------------------- set move
+    # --------------------------------------------------------------- motor control
     async def setPosition(self, position, max_attempts=DEFAULT_MAX_ATTEMPTS):
-        async with self._adapter_lock:
-            return await self._setPosition(position, max_attempts)
-
-    async def _setPosition(self, position, max_attempts):
         position = max(0, min(100, int(position)))
-        client = await self._connect_device(max_attempts=max_attempts)
         blind_command = position if self.direction else 100 - position
+        async with self._adapter_lock:
+            success = await self._write_motor_command(self.IdMove, blind_command, max_attempts)
+            if success:
+                self.position = position  # фактическую позицию подтвердит опрос
+            return success
+
+    async def stop(self, max_attempts=DEFAULT_MAX_ATTEMPTS):
+        async with self._adapter_lock:
+            return await self._write_motor_command(self.IdStop, 0xCC, max_attempts)
+
+    async def _write_motor_command(self, command, value, max_attempts):
+        client = await self._connect_device(max_attempts=max_attempts)
         self.log.debug(f"{_ts()} - Connected to device {self.mac}")
         try:
-            await client.write_gatt_char(CHAR_UUID, self._build_message(self.IdMove, [blind_command]), response=False)
-            self.log.debug(f"{_ts()} - Sent position command to {self.mac}")
-            self.position = position   # оптимистично; реальное значение подтвердит getPosition
+            frame = self._build_message(command, [value])
+            await client.write_gatt_char(CHAR_UUID, frame, response=False)
+            self.log.debug(f"{_ts()} - Sent motor command 0x{command:02x} to {self.mac}")
             return True
         except Exception as e:
-            self.log.warning(f"{_ts()} - Failed to set position on {self.mac}: {type(e).__name__}: {e}")
+            self.log.warning(
+                f"{_ts()} - Failed to send motor command 0x{command:02x} to {self.mac}: {type(e).__name__}: {e}"
+            )
             return False
         finally:
             await self._safe_disconnect(client)

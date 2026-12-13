@@ -86,6 +86,7 @@ mqtt = MQTTClient(BRIDGE_ID, will_message=_will)
 AM43_COVERS = {}          # mac -> AM43Blind
 LOCKS = {}                # mac -> asyncio.Lock (сериализация доступа к BLE на устройство)
 PENDING_TARGETS = {}      # mac -> последняя ожидающая команда движения
+STOP_REQUESTS = {}        # mac -> asyncio.Event запроса остановки привода
 ACTIVE_COMMANDS = set()   # приводы, для которых уже запущена обработка команд
 last_move = {}            # mac -> time.monotonic() последней команды движения
 READ_LIGHT = {}           # mac -> bool: читать/публиковать яркость (по умолчанию False)
@@ -115,48 +116,71 @@ def publish_light(cover):
 
 
 async def _execute_cover_command(cover, mac, target):
-    target = max(0, min(100, int(target)))
+    stopping = target is None
+    action = 'STOP' if stopping else f'target={target}'
     try:
-        success = await cover.setPosition(target, max_attempts=COMMAND_RETRIES)
+        if stopping:
+            success = await cover.stop(max_attempts=COMMAND_RETRIES)
+        else:
+            success = await cover.setPosition(target, max_attempts=COMMAND_RETRIES)
     except ConnectionError as e:
-        # Сбой одной команды НЕ роняет весь мост — стойкие отказы ловит poll_loop.
-        log.error(f'Cannot connect to {mac} after {COMMAND_RETRIES} attempts: {e}')
+        log.error(f'Cannot connect to {mac} for {action} after {COMMAND_RETRIES} attempts: {e}')
         return
     if not success:
-        log.warning(f'Command write failed for {mac}')
+        log.warning(f'Command write failed for {mac} ({action})')
         return
 
-    # Помечаем момент хода: light_loop теперь не тронет свет ещё LIGHT_SETTLE секунд.
     last_move[mac] = time.monotonic()
-    log.info(f'Command sent to {mac} (target={target}), waiting {MOTOR_DELAY}s for motor')
-    await asyncio.sleep(MOTOR_DELAY)
+    if stopping:
+        log.info(f'STOP sent to {mac}')
+    else:
+        log.info(f'Command sent to {mac} ({action}), waiting {MOTOR_DELAY}s for motor')
+        try:
+            await asyncio.wait_for(STOP_REQUESTS[mac].wait(), timeout=MOTOR_DELAY)
+        except asyncio.TimeoutError:
+            pass
+        if STOP_REQUESTS[mac].is_set():
+            return
 
     try:
         refreshed = await cover.getStatus(max_attempts=COMMAND_RETRIES)
     except ConnectionError:
-        log.warning(f'Could not read status after command for {mac}')
+        log.warning(f'Could not read status after command for {mac} ({action})')
         return
-    # Свет здесь НЕ публикуем — этим занимается light_loop, только в покое.
+    if stopping and 'position' not in refreshed:
+        log.warning(f'Position not refreshed after STOP for {mac}')
+        return
     publish_position_battery(cover, refreshed)
     log.info(f'{mac}: position={cover.position}, battery={cover.battery}, refreshed={sorted(refreshed)}')
 
 
 async def _submit_cover_command(cover, mac, target):
-    PENDING_TARGETS[mac] = target
+    stop_requested = STOP_REQUESTS[mac]
+    if target is None:
+        PENDING_TARGETS.pop(mac, None)
+        stop_requested.set()
+    else:
+        PENDING_TARGETS[mac] = target
+
     if mac in ACTIVE_COMMANDS:
         return
 
     ACTIVE_COMMANDS.add(mac)
     try:
-        while mac in PENDING_TARGETS and not STOP.is_set():
+        while not STOP.is_set() and (stop_requested.is_set() or mac in PENDING_TARGETS):
             async with LOCKS[mac]:
                 if STOP.is_set():
                     break
-                # Пока ждём блокировку, новые команды заменяют ожидающую цель.
-                target = PENDING_TARGETS.pop(mac)
-                await _execute_cover_command(cover, mac, target)
+                if not stop_requested.is_set():
+                    target = PENDING_TARGETS.pop(mac)
+                    await _execute_cover_command(cover, mac, target)
+                # Остановка, прервавшая ожидание мотора, выполняется до передачи блокировки опросу.
+                if stop_requested.is_set() and not STOP.is_set():
+                    stop_requested.clear()
+                    await _execute_cover_command(cover, mac, None)
     finally:
         PENDING_TARGETS.pop(mac, None)
+        stop_requested.clear()
         ACTIVE_COMMANDS.remove(mac)
 
 
@@ -179,6 +203,8 @@ async def on_message(client, topic, payload, qos, properties):
                 await _submit_cover_command(cover, mac, 100)
             elif cmd == 'CLOSE':
                 await _submit_cover_command(cover, mac, 0)
+            elif cmd == 'STOP':
+                await _submit_cover_command(cover, mac, None)
             else:
                 log.warning(f'Unknown set command for {mac}: {cmd!r}')
     return 0
@@ -285,6 +311,7 @@ async def init_loop(loop):
                           CONFIG['devices'][device]['topic'])
         AM43_COVERS[device] = cover
         LOCKS[device] = asyncio.Lock()
+        STOP_REQUESTS[device] = asyncio.Event()
         last_move[device] = 0.0   # ещё не двигали -> свет можно прочитать сразу
         # Чтение/публикация яркости — ТОЛЬКО если явно задано параметром read_light: true
         # в settings.conf у конкретного устройства (по умолчанию выключено). При выключенном
