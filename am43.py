@@ -22,10 +22,10 @@ class AM43Blind():
     START_BYTE = 0x9a
     DEFAULT_MAX_ATTEMPTS = 3          # раньше max_attempts=None => бесконечный реконнект
     NOTIFY_TIMEOUT = 10               # сек ожидания ответа на каждый запрос
-    RECONNECT_DELAY = 5               # сек между попытками подключения
+    RECONNECT_DELAY = 6               # сек между попытками подключения
     INPROGRESS_RETRY_DELAY = 1.0      # короткий повтор при org.bluez InProgress
     BLE_SETTLE_DELAY = 1.5            # сек паузы после disconnect (даём BlueZ доразорвать)
-    CONNECT_TIMEOUT = 45              # сек на одну попытку connect() целиком (скан + подключение + сервисы).
+    CONNECT_TIMEOUT = 10              # сек на одну попытку connect() целиком (скан + подключение + сервисы).
                                       # Внутренние таймауты bleak (10-30 с) не покрывают D-Bus-вызовы к bluetoothd
                                       # (StartDiscovery/StopDiscovery/Connect без ответа) — 2026-10-08 такой вызов
                                       # завис навсегда и остановил мост целиком.
